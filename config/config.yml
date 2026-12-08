@@ -68,8 +68,7 @@ input:
         # blacklist. Pairs with either side in these regions are removed with
         # `pairtools select` before deduplication and saved to
         # {library}.{assembly}.blacklisted.pairs.gz, so nodups pairs, dedup stats and
-        # coolers exclude them. P(s) is computed from the filtered pairs, but its
-        # normalisation still counts blacklisted bases.
+        # coolers exclude them. P(s) is then normalised over non-blacklisted bases.
         # Not applied to libraries with a genomic view (coordinates differ).
         blacklist_path: ''
 

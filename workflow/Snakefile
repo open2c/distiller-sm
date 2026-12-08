@@ -1181,6 +1181,7 @@ rule scaling_pairs_library:
     input:
         pairs=f"{pairs_library_folder}/{{library}}.{{assembly_name}}.nodups.pairs.gz",
         chromsizes=get_library_chromsizes,
+        blacklist=get_library_blacklist,
     output:
         scaling=f"{pairs_library_folder}/{{library}}.{{assembly_name}}.nodups.scaling.tsv",
     log:
@@ -1209,8 +1210,23 @@ rule scaling_pairs_library:
             and "--regions" not in config["scaling_pairs"].get("scaling_options", "")
         ),
         view_tmp=lambda wildcards, output: f"{output.scaling}.view.tmp.tsv",
+        blacklist_script=f"{scripts_dir}/scaling_blacklist.py",
     shell:
+        # With a blacklist, the pairs were already filtered in merge_dedup, but n_bp2
+        # must count only non-blacklisted locus pairs: scaling_blacklist.py computes
+        # that (same output format; scaling_options are not used on this path).
         r"""
+        if [ -n "{input.blacklist}" ]; then
+            python {params.blacklist_script} {input.pairs} \
+                --chromsizes {input.chromsizes} \
+                --blacklist {input.blacklist} \
+                --dist-range {params.min_distance} {params.max_distance} \
+                --n-dist-bins-decade {params.n_dist_bins_decade} \
+                --nproc-in {threads} \
+                -o {output.scaling} \
+                >{log[0]} 2>&1
+            exit 0
+        fi
         view_arg=""
         if [ "{params.auto_view}" = "True" ]; then
             awk -v OFS='\t' 'BEGIN {{print "chrom", "start", "end", "name"}} {{print $1, 0, $2, $1}}' \
