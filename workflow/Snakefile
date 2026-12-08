@@ -43,6 +43,20 @@ chromsizes_path = config["input"]["genome"].get(
 genomic_views = config.get("input", {}).get("genomic_views", {})
 keep_view_genomes = config.get("input", {}).get("keep_view_genomes", False)
 
+# Optional BED file of regions (e.g. ENCODE blacklist) whose pairs are removed
+# before deduplication. Coordinates refer to the reference assembly, so it is not
+# applied to libraries with a genomic view (their coordinates differ).
+blacklist_path = config["input"]["genome"].get("blacklist_path") or ""
+scripts_dir = str(Path(workflow.basedir) / "scripts")
+
+
+def get_library_blacklist(wildcards):
+    """Return [blacklist_path] if the blacklist applies to this library, else []."""
+    if blacklist_path and wildcards.library not in genomic_views:
+        return [blacklist_path]
+    return []
+
+
 def get_library_assembly(library):
     """Return the assembly name for a library: '{assembly}.{view_stem}' if it has a
     genomic view, otherwise the base assembly name.
@@ -574,7 +588,7 @@ if mapper == "chromap":
         log:
             f"logs/chromap_index/{assembly}.log",
 
-elif mapper in ("bwa-mem", "bwa-mem2", "bwa-meme", "bwa-mem3"):
+elif mapper in ("bwa-mem", "bwa-mem2", "bwa-meme"):
 
     rule bwaindex:
         input:
@@ -591,6 +605,40 @@ elif mapper in ("bwa-mem", "bwa-mem2", "bwa-meme", "bwa-mem3"):
             bwa=mapper,
         wrapper:
             "v9.9.0/bio/bwa-memx/index"
+
+    use rule bwaindex as bwaindex_global with:
+        input:
+            genome=genome_path,
+        output:
+            idx=multiext(genome_path, *IDX_EXTS),
+        log:
+            f"logs/bwaindex/{assembly}.log",
+
+elif mapper == "bwa-mem3":
+    # The snakemake-wrappers bwa-memx/index wrapper does not support bwa-mem3,
+    # so index directly with the bwa-mem3 conda env (same one used for mapping).
+
+    rule bwaindex:
+        input:
+            genome=f"{view_genomes_folder}/{{library}}.{assembly}.fa",
+        output:
+            idx=_maybe_temp(
+                multiext(f"{view_genomes_folder}/{{library}}.{assembly}.fa", *IDX_EXTS)
+            ),
+        log:
+            f"logs/bwaindex/{{library}}.{assembly}.log",
+        cache: True
+        conda:
+            "envs/bwa_mem3.yml"
+        threads: 16
+        resources:
+            # Peak memory budget for the index build; override with --set-resources.
+            mem_mb=150000,
+        # --emit-unpacked-ref writes the .0123 file, which bwa-mem3 skips by default
+        # but which IDX_EXTS (shared with bwa-mem2) lists as a required index file.
+        shell:
+            "bwa-mem3 index -t {threads} --max-memory {resources.mem_mb}M "
+            "--emit-unpacked-ref {input.genome} >{log} 2>&1"
 
     use rule bwaindex as bwaindex_global with:
         input:
@@ -935,6 +983,13 @@ if config["dedup"].get("save_by_tile_dups", False):
     merge_output += [
         f"{pairs_library_folder}/{{library}}.{{assembly_name}}.by_tile_dups.txt"
     ]
+# Appended last so the positional {output[i]} indices used above stay valid.
+blacklisted_pairs_output = (
+    f"{pairs_library_folder}/{{library}}.{{assembly_name}}.blacklisted.pairs.gz"
+)
+merge_dedup_blacklist_log = "logs/merge_dedup/{library}.{assembly_name}.blacklist.log"
+if blacklist_path:
+    merge_output += [blacklisted_pairs_output]
 
 
 rule merge_dedup:
@@ -943,10 +998,12 @@ rule merge_dedup:
             f"{pairs_runs_folder}/{wildcards.library}/{{run}}.{wildcards.assembly_name}.pairs.gz",
             run=list(LIBRARY_RUN_FASTQS[wildcards.library].keys()),
         ),
+        blacklist=get_library_blacklist,
     output:
         merge_output,
     log:
         "logs/merge_dedup/{library}.{assembly_name}.log",
+        merge_dedup_blacklist_log,
     benchmark:
         "benchmarks/merge_dedup/{library}.{assembly_name}.tsv"
     conda:
@@ -956,19 +1013,39 @@ rule merge_dedup:
         dedup_options=lambda wildcards: config["dedup"].get("dedup_options", ""),
         max_mismatch_bp=config["dedup"]["max_mismatch_bp"],
         merge_command=lambda wildcards, input, threads: (
-            f"pairtools merge {input} --nproc {threads} --keep-first-header | "
-            if len(input) > 1
-            else f"bgzip -dc -@ {threads-1} {input} | "
+            f"pairtools merge {input.pairs} --nproc {threads} --keep-first-header | "
+            if len(input.pairs) > 1
+            else f"bgzip -dc -@ {threads-1} {input.pairs} | "
         ),
         phase_command=lambda wildcards, threads: (
             f'pairtools phase --tag-mode {config["phase"]["tag_mode"]} --phase-suffixes {" ".join(config["phase"]["suffixes"])} | pairtools sort --nproc {threads-1} | '
             if config.get("phase", {}).get("do_phase", False)
             else ""
         ),
+        # Drop pairs with a side in a blacklisted region (pairtools select); they are
+        # saved to .blacklisted.pairs.gz. For libraries with a genomic view, /dev/null
+        # is used so the output file still exists (header only).
+        blacklist_command=lambda wildcards, input: (
+            "pairtools select "
+            "--startup-code \"import sys; sys.path.insert(0, '{scripts}'); "
+            "from blacklist_lookup import load_blacklist; "
+            "in_blacklist = load_blacklist('{bl}')\" "
+            "--output-rest '{out}' "
+            "'not (in_blacklist(chrom1, pos1) or in_blacklist(chrom2, pos2))' "
+            "2>{log} | ".format(
+                scripts=scripts_dir,
+                bl=input.blacklist[0] if input.blacklist else "/dev/null",
+                out=blacklisted_pairs_output.format(**wildcards),
+                log=merge_dedup_blacklist_log.format(**wildcards),
+            )
+            if blacklist_path
+            else ""
+        ),
     shell:
         (
             r"{params.merge_command}"
             + r"{params.phase_command}"
+            + r"{params.blacklist_command}"
             + dedup_command
             + " >{log[0]} 2>&1"
         )
@@ -1104,6 +1181,7 @@ rule scaling_pairs_library:
     input:
         pairs=f"{pairs_library_folder}/{{library}}.{{assembly_name}}.nodups.pairs.gz",
         chromsizes=get_library_chromsizes,
+        blacklist=get_library_blacklist,
     output:
         scaling=f"{pairs_library_folder}/{{library}}.{{assembly_name}}.nodups.scaling.tsv",
     log:
@@ -1124,15 +1202,46 @@ rule scaling_pairs_library:
         ),
         n_dist_bins_decade=config["scaling_pairs"].get("n_dist_bins_decade", 10),
         extra=config["scaling_pairs"].get("scaling_options", ""),
+        # pairtools <=1.1.3 runs `scaling` without chromsizes, so chromosome ends are
+        # unknown (end=-1) and n_bp2 (the P(s) normalisation) is wrong. Passing whole
+        # chromosomes as a --view fixes it, unless the user supplies their own view.
+        auto_view=lambda wildcards: (
+            "--view" not in config["scaling_pairs"].get("scaling_options", "")
+            and "--regions" not in config["scaling_pairs"].get("scaling_options", "")
+        ),
+        view_tmp=lambda wildcards, output: f"{output.scaling}.view.tmp.tsv",
+        blacklist_script=f"{scripts_dir}/scaling_blacklist.py",
     shell:
+        # With a blacklist, the pairs were already filtered in merge_dedup, but n_bp2
+        # must count only non-blacklisted locus pairs: scaling_blacklist.py computes
+        # that (same output format; scaling_options are not used on this path).
         r"""
+        if [ -n "{input.blacklist}" ]; then
+            python {params.blacklist_script} {input.pairs} \
+                --chromsizes {input.chromsizes} \
+                --blacklist {input.blacklist} \
+                --dist-range {params.min_distance} {params.max_distance} \
+                --n-dist-bins-decade {params.n_dist_bins_decade} \
+                --nproc-in {threads} \
+                -o {output.scaling} \
+                >{log[0]} 2>&1
+            exit 0
+        fi
+        view_arg=""
+        if [ "{params.auto_view}" = "True" ]; then
+            awk -v OFS='\t' 'BEGIN {{print "chrom", "start", "end", "name"}} {{print $1, 0, $2, $1}}' \
+                {input.chromsizes} > {params.view_tmp}
+            view_arg="--view {params.view_tmp}"
+        fi
         pairtools scaling \
         --dist-range {params.min_distance} {params.max_distance} \
         --n-dist-bins-decade {params.n_dist_bins_decade} \
+        $view_arg \
         {params.extra} \
         -o {output.scaling} \
         {input.pairs} \
         >{log[0]} 2>&1
+        rm -f {params.view_tmp}
         """
 
 

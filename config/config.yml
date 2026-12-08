@@ -64,6 +64,13 @@ input:
         assembly_name: 'sacCer3'
         bwa_index_wildcard_path: 'test/genome/sacCer3.fa.gz*'
         chrom_sizes_path: 'test/genome/sacCer3.chrom.sizes'
+        # Optional BED file (plain or .gz) of regions to exclude, e.g. the ENCODE
+        # blacklist. Pairs with either side in these regions are removed with
+        # `pairtools select` before deduplication and saved to
+        # {library}.{assembly}.blacklisted.pairs.gz, so nodups pairs, dedup stats and
+        # coolers exclude them. P(s) is then normalised over non-blacklisted bases.
+        # Not applied to libraries with a genomic view (coordinates differ).
+        blacklist_path: ''
 
 
 do_fastqc: False
